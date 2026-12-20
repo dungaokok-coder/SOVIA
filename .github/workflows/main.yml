@@ -1,5 +1,4 @@
 # file: .github/workflows/main.yml
-# Tự nhận diện repo: Xcode / Theos / HTML-JS → build IPA
 name: Build IPA
 
 on:
@@ -10,60 +9,70 @@ on:
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 0
 
       - name: Setup Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '16.0'
 
-      - name: Detect repo type
-        id: detect
+      - name: Inspect repository
+        id: inspect
         run: |
+          echo "=== ROOT ==="
           ls -la
-          echo "=== FILES ==="
-          find . -maxdepth 4 -not -path './.git/*' -not -path './.github/*' | head -80
+          echo ""
+          echo "=== FILE TREE (depth 5) ==="
+          find . -maxdepth 5 -not -path './.git/*' -not -path './.github/*' | sort
+          echo ""
+          echo "=== FILE TYPES ==="
+          find . -type f -not -path './.git/*' | sed 's|.*\.||' | sort | uniq -c | sort -rn | head -30
+          echo ""
+          echo "=== TOTAL SIZE ==="
+          du -sh .
 
-          if find . -name "*.xcodeproj" -maxdepth 4 | grep -q .; then
+          # Detect repo type
+          if find . -name "*.xcodeproj" -o -name "*.xcworkspace" | grep -q .; then
             echo "type=xcode" >> $GITHUB_OUTPUT
-            echo "Phát hiện: Xcode project"
-          elif [ -f "Makefile" ] && grep -q "THEOS" Makefile; then
+            echo ">>> DETECTED: Xcode project"
+          elif [ -f "Makefile" ] && grep -qi "theos\|tweak\|bundle" Makefile 2>/dev/null; then
             echo "type=theos" >> $GITHUB_OUTPUT
-            echo "Phát hiện: Theos tweak"
+            echo ">>> DETECTED: Theos tweak"
           elif find . -name "*.html" -maxdepth 3 | grep -q .; then
             echo "type=web" >> $GITHUB_OUTPUT
-            echo "Phát hiện: Web app (HTML/JS) — sẽ bọc WebView"
+            echo ">>> DETECTED: HTML/Web app → wrap WebView"
+          elif find . -name "*.py" -maxdepth 3 | grep -q .; then
+            echo "type=python" >> $GITHUB_OUTPUT
+            echo ">>> DETECTED: Python scripts (không build IPA trực tiếp được)"
           else
             echo "type=unknown" >> $GITHUB_OUTPUT
-            echo "Không nhận diện được loại repo"
+            echo ">>> DETECTED: unknown"
           fi
 
-      # ========== BRANCH 1: XCODE ==========
+      # ========== XCODE ==========
       - name: Build Xcode project
-        if: steps.detect.outputs.type == 'xcode'
+        if: steps.inspect.outputs.type == 'xcode'
         run: |
           PROJ=$(find . -name "*.xcodeproj" -maxdepth 4 | head -1)
-          SCHEME=$(xcodebuild -project "$PROJ" -list -json | python3 -c "import sys,json; print(json.load(sys.stdin)['project']['schemes'][0])")
-          echo "Project: $PROJ / Scheme: $SCHEME"
-          xcodebuild \
-            -project "$PROJ" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+          if [ -z "$PROJ" ]; then
+            PROJ=$(find . -name "*.xcworkspace" -maxdepth 4 | head -1)
+            SCHEME=$(xcodebuild -workspace "$PROJ" -list -json | python3 -c "import sys,json; print(json.load(sys.stdin)['workspace']['schemes'][0])")
+            xcodebuild -workspace "$PROJ" -scheme "$SCHEME" -configuration Release -sdk iphoneos -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+          else
+            SCHEME=$(xcodebuild -project "$PROJ" -list -json | python3 -c "import sys,json; print(json.load(sys.stdin)['project']['schemes'][0])")
+            xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release -sdk iphoneos -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+          fi
 
-      # ========== BRANCH 2: THEOS ==========
+      # ========== THEOS ==========
       - name: Setup Theos
-        if: steps.detect.outputs.type == 'theos'
+        if: steps.inspect.outputs.type == 'theos'
         run: |
           export THEOS=$HOME/theos
           echo "THEOS=$THEOS" >> $GITHUB_ENV
@@ -73,40 +82,42 @@ jobs:
           mkdir -p $THEOS/sdks
           mv sdks-master/*.sdk $THEOS/sdks/ 2>/dev/null || true
 
-      - name: Build Theos tweak
-        if: steps.detect.outputs.type == 'theos'
+      - name: Build Theos
+        if: steps.inspect.outputs.type == 'theos'
         run: |
           export THEOS=$HOME/theos
           export PATH=$THEOS/bin:$PATH
           make package FINALPACKAGE=1
           DEB=$(find . -name "*.deb" -maxdepth 3 | head -1)
-          echo "DEB=$DEB" >> $GITHUB_ENV
           mkdir -p extract
           dpkg-deb -x "$DEB" extract
           DYLIB=$(find extract -name "*.dylib" | head -1)
           echo "DYLIB=$DYLIB" >> $GITHUB_ENV
           ls -lh "$DYLIB"
 
-      # ========== BRANCH 3: WEB (HTML/JS) → WRAPPER ==========
-      - name: Create WebView wrapper
-        if: steps.detect.outputs.type == 'web'
+      # ========== WEB → Swift WKWebView Wrapper ==========
+      - name: Build Web wrapper IPA
+        if: steps.inspect.outputs.type == 'web'
         run: |
           HTML=$(find . -name "*.html" -maxdepth 3 | head -1)
-          echo "HTML: $HTML"
-          mkdir -p WrapperApp/WrapperApp
-          cp "$HTML" WrapperApp/WrapperApp/index.html
+          echo "HTML source: $HTML"
 
-          cat > WrapperApp/WrapperApp/AppDelegate.swift <<'SWIFT'
+          brew install xcodegen
+
+          mkdir -p Wrapper/Sources Wrapper/Resources
+          cp "$HTML" Wrapper/Resources/index.html
+
+          cat > Wrapper/Sources/AppDelegate.swift <<'SWIFT'
           import UIKit
           import WebKit
 
           @main
           class AppDelegate: UIResponder, UIApplicationDelegate {
               var window: UIWindow?
-              func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+              func application(_ application: UIApplication,
+                               didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
                   window = UIWindow(frame: UIScreen.main.bounds)
-                  let vc = WebViewController()
-                  window?.rootViewController = vc
+                  window?.rootViewController = WebViewController()
                   window?.makeKeyAndVisible()
                   return true
               }
@@ -118,6 +129,7 @@ jobs:
                   super.viewDidLoad()
                   let config = WKWebViewConfiguration()
                   config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+                  config.setValue(true, forKey: "allowUniversalAccessFromFileURLs")
                   webView = WKWebView(frame: view.bounds, configuration: config)
                   webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                   view.addSubview(webView)
@@ -128,64 +140,57 @@ jobs:
           }
           SWIFT
 
-          cat > WrapperApp/WrapperApp/Info.plist <<'PLIST'
+          cat > Wrapper/Sources/Info.plist <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-              <key>CFBundleIdentifier</key><string>com.wrapper.app</string>
-              <key>CFBundleName</key><string>Wrapper</string>
+              <key>CFBundleIdentifier</key><string>com.sovia.app</string>
+              <key>CFBundleName</key><string>SOVIA</string>
+              <key>CFBundleDisplayName</key><string>SOVIA</string>
               <key>CFBundleShortVersionString</key><string>1.0</string>
               <key>CFBundleVersion</key><string>1</string>
-              <key>UILaunchStoryboardName</key><string></string>
-              <key>UIRequiredDeviceCapabilities</key><array><string>armv7</string></array>
+              <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+              <key>CFBundlePackageType</key><string>APPL</string>
               <key>UISupportedInterfaceOrientations</key>
               <array>
                   <string>UIInterfaceOrientationPortrait</string>
                   <string>UIInterfaceOrientationLandscapeLeft</string>
                   <string>UIInterfaceOrientationLandscapeRight</string>
               </array>
+              <key>UILaunchScreen</key><dict/>
           </dict>
           </plist>
           PLIST
 
-          cd WrapperApp
-          xcodegen generate 2>/dev/null || {
-            echo "Cài xcodegen..."
-            brew install xcodegen
-            cat > project.yml <<'YAML'
-          name: WrapperApp
+          cat > Wrapper/project.yml <<'YAML'
+          name: SOVIA
           options:
-            bundleIdPrefix: com.wrapper
+            bundleIdPrefix: com.sovia
             deploymentTarget:
               iOS: "14.0"
           targets:
-            WrapperApp:
+            SOVIA:
               type: application
               platform: iOS
-              sources: [WrapperApp]
+              sources:
+                - Sources
+                - Resources
               settings:
                 base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.wrapper.app
+                  PRODUCT_BUNDLE_IDENTIFIER: com.sovia.app
                   CODE_SIGNING_REQUIRED: "NO"
                   CODE_SIGNING_ALLOWED: "NO"
+                  INFOPLIST_FILE: Sources/Info.plist
           YAML
-            xcodegen generate
-          }
-          xcodebuild \
-            -project WrapperApp.xcodeproj \
-            -scheme WrapperApp \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath ../build/DerivedData \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
 
-      # ========== PACKAGE IPA (Xcode + Web) ==========
-      - name: Package IPA
-        if: steps.detect.outputs.type == 'xcode' || steps.detect.outputs.type == 'web'
+          cd Wrapper
+          xcodegen generate
+          xcodebuild -project SOVIA.xcodeproj -scheme SOVIA -configuration Release -sdk iphoneos -derivedDataPath ../build/DerivedData CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+
+      # ========== PACKAGE IPA ==========
+      - name: Package IPA (Xcode + Web)
+        if: steps.inspect.outputs.type == 'xcode' || steps.inspect.outputs.type == 'web'
         run: |
           APP=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" -maxdepth 1 | head -1)
           if [ -z "$APP" ]; then echo "::error::Không tìm thấy .app"; exit 1; fi
@@ -197,7 +202,7 @@ jobs:
           ls -lh ../app-unsigned.ipa
 
       - name: Upload IPA
-        if: steps.detect.outputs.type == 'xcode' || steps.detect.outputs.type == 'web'
+        if: steps.inspect.outputs.type == 'xcode' || steps.inspect.outputs.type == 'web'
         uses: actions/upload-artifact@v4
         with:
           name: app-unsigned-ipa
@@ -205,9 +210,26 @@ jobs:
           retention-days: 30
 
       - name: Upload tweak dylib
-        if: steps.detect.outputs.type == 'theos'
+        if: steps.inspect.outputs.type == 'theos'
         uses: actions/upload-artifact@v4
         with:
           name: tweak-dylib
           path: ${{ env.DYLIB }}
           retention-days: 30
+
+      - name: Final report
+        if: always()
+        run: |
+          echo "=========================================="
+          echo "Repo type: ${{ steps.inspect.outputs.type }}"
+          echo "=========================================="
+          if [ "${{ steps.inspect.outputs.type }}" = "unknown" ]; then
+            echo "::error::Repo không khớp loại nào — xem log 'Inspect repository' để biết cấu trúc"
+            exit 1
+          fi
+          if [ "${{ steps.inspect.outputs.type }}" = "python" ]; then
+            echo "::warning::Repo là Python scripts — không build được IPA trực tiếp"
+            echo "Cần: (1) chuyển sang HTML/JS để wrap WebView, hoặc (2) viết lại thành app Xcode"
+            exit 1
+          fi
+          echo "✅ Build hoàn tất — tải artifact ở tab Actions"
