@@ -42,49 +42,126 @@ jobs:
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
           echo "Found project: $PROJECT"
 
-      - name: Diagnose AppState usage
+      - name: Diagnose app icon
         shell: bash
         run: |
-          echo "=== Tìm SettingsView.swift và xem nó dùng AppState như thế nào ==="
-          SETTINGS_FILE=$(find . -name "SettingsView.swift" -print -quit)
-          if [ -n "$SETTINGS_FILE" ]; then
-            echo "--- File: $SETTINGS_FILE ---"
-            head -30 "$SETTINGS_FILE"
-            echo ""
-            echo "--- Dòng 80-90 ---"
-            sed -n '80,90p' "$SETTINGS_FILE"
-            echo ""
-            echo "--- Tất cả property của AppState được tham chiếu ---"
-            grep -oE "appState\.[A-Za-z0-9_]+|\\\$appState\.[A-Za-z0-9_]+" "$SETTINGS_FILE" | sort -u | head -40
-          fi
+          echo "=== Tìm AppIcon.appiconset ==="
+          find . -name "*.appiconset" -type d
+          echo ""
+          echo "=== Liệt kê file icon + kích thước ==="
+          find . -name "*.appiconset" -type d | while read -r DIR; do
+            echo "--- $DIR ---"
+            ls -la "$DIR" || true
+            for PNG in "$DIR"/*.png; do
+              [ -f "$PNG" ] && sips -g pixelWidth -g pixelHeight "$PNG" 2>/dev/null || true
+            done
+          done
+          echo ""
+          echo "=== Contents.json ==="
+          find . -name "*.appiconset" -type d -exec cat "{}/Contents.json" \; | head -100 || true
 
-      - name: Remove old stub + inject proper AppState
+      - name: Fix AppIcon sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Sửa kích thước AppIcon về 1024x1024 ==="
+
+          find . -name "*.appiconset" -type d | while read -r DIR; do
+            echo "→ Xử lý $DIR"
+
+            # Tìm PNG lớn nhất trong thư mục (dùng làm gốc resize)
+            BIGGEST=$(ls -S "$DIR"/*.png 2>/dev/null | head -1)
+
+            if [ -z "$BIGGEST" ]; then
+              echo "  ⚠ Không có PNG nào → tạo icon placeholder SOVIA"
+
+              # Dùng python tạo ảnh 1024x1024 đơn giản
+              python3 <<'PYEOF'
+          import struct, zlib, os
+
+          def create_png(path, width, height, color):
+              # Tạo PNG 1 màu đơn giản bằng zlib
+              def chunk(chunk_type, data):
+                  c = chunk_type + data
+                  return struct.pack('!I', len(data)) + c + struct.pack('!I', zlib.crc32(c) & 0xffffffff)
+              raw = b''
+              for y in range(height):
+                  raw += b'\x00' + bytes(color) * width
+              png = b'\x89PNG\r\n\x1a\n'
+              png += chunk(b'IHDR', struct.pack('!IIBBBBB', width, height, 8, 2, 0, 0, 0))
+              png += chunk(b'IDAT', zlib.compress(raw))
+              png += chunk(b'IEND', b'')
+              with open(path, 'wb') as f:
+                  f.write(png)
+          PYEOF
+            else
+              echo "  Icon gốc: $BIGGEST"
+              W=$(sips -g pixelWidth "$BIGGEST" | awk '/pixelWidth/ {print $2}')
+              H=$(sips -g pixelHeight "$BIGGEST" | awk '/pixelHeight/ {print $2}')
+              echo "  Kích thước hiện tại: ${W}x${H}"
+            fi
+
+            # Resize tất cả PNG về đúng kích thước mà Contents.json yêu cầu
+            # Cách đơn giản nhất: resize tất cả PNG lớn về 1024x1024 nếu > 1024
+            for PNG in "$DIR"/*.png; do
+              [ -f "$PNG" ] || continue
+              PW=$(sips -g pixelWidth "$PNG" | awk '/pixelWidth/ {print $2}')
+              PH=$(sips -g pixelHeight "$PNG" | awk '/pixelHeight/ {print $2}')
+              NAME=$(basename "$PNG")
+
+              # Nếu là AppIcon-1024 hoặc tên có "1024" → resize về 1024
+              if echo "$NAME" | grep -q "1024"; then
+                if [ "$PW" != "1024" ] || [ "$PH" != "1024" ]; then
+                  echo "  Resize $NAME từ ${PW}x${PH} → 1024x1024"
+                  sips -z 1024 1024 "$PNG" --out "$PNG" >/dev/null
+                fi
+              fi
+              # Các file khác: nếu quá lớn, resize về đúng theo size trong tên nếu có
+              if echo "$NAME" | grep -qE "-(20|29|40|58|60|76|80|87|120|152|167|180|1024)"; then
+                # Trích xuất kích thước từ tên
+                SIZE=$(echo "$NAME" | grep -oE "[0-9]+" | tail -1)
+                if [ "$SIZE" -ge 20 ] && [ "$SIZE" -le 1024 ]; then
+                  if [ "$PW" != "$SIZE" ] || [ "$PH" != "$SIZE" ]; then
+                    echo "  Resize $NAME từ ${PW}x${PH} → ${SIZE}x${SIZE}"
+                    sips -z "$SIZE" "$SIZE" "$PNG" --out "$PNG" >/dev/null
+                  fi
+                fi
+              fi
+            done
+
+            # Xoá AppIcon-1024.png cũ nếu có mà Contents.json không nhắc đến → tránh báo lỗi "no applicable content"
+            # Hoặc ngược lại — kiểm tra Contents.json có yêu cầu 1024 không
+            if [ -f "$DIR/Contents.json" ]; then
+              if grep -q "1024" "$DIR/Contents.json"; then
+                # Contents.json cần 1024 → đảm bảo có file
+                if [ ! -f "$DIR/AppIcon-1024.png" ]; then
+                  echo "  Contents.json cần 1024 → tạo từ icon lớn nhất"
+                  if [ -n "$BIGGEST" ] && [ -f "$BIGGEST" ]; then
+                    cp "$BIGGEST" "$DIR/AppIcon-1024.png"
+                    sips -z 1024 1024 "$DIR/AppIcon-1024.png" --out "$DIR/AppIcon-1024.png" >/dev/null
+                  fi
+                fi
+              fi
+            fi
+          done
+
+          echo "=== Verify lại ==="
+          find . -name "*.appiconset" -type d | while read -r DIR; do
+            echo "--- $DIR ---"
+            for PNG in "$DIR"/*.png; do
+              [ -f "$PNG" ] && sips -g pixelWidth -g pixelHeight "$PNG" 2>/dev/null | grep -E "(pixel|png)" || true
+            done
+          done
+
+      - name: Ensure AppState stub exists (inline)
         shell: bash
         run: |
           set -euo pipefail
           SETTINGS_FILE=$(find . -name "SettingsView.swift" -print -quit)
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "::error::Không tìm thấy SettingsView.swift"
-            exit 1
-          fi
-
-          # Xoá stub cũ (nếu lần chạy trước đã inject) — tìm đánh dấu END STUB cũ
-          if grep -q "AUTO-INJECTED APPSTATE STUB" "$SETTINGS_FILE"; then
-            echo "Tìm thấy stub cũ → xoá để inject stub mới"
-            python3 -c "
-          with open('$SETTINGS_FILE') as f:
-              content = f.read()
-          idx = content.find('// ==================== AUTO-INJECTED APPSTATE STUB')
-          if idx > 0:
-              content = content[:idx]
-          with open('$SETTINGS_FILE', 'w') as f:
-              f.write(content)
-          print('Đã xoá stub cũ')
-          "
-          fi
-
-          # Inject stub mới với property isSupported + đầy đủ
-          cat >> "$SETTINGS_FILE" <<'SWIFT'
+          if [ -n "$SETTINGS_FILE" ]; then
+            if ! grep -rqn "struct AppState\|class AppState\|enum AppState" . --include="*.swift" 2>/dev/null; then
+              echo "⚠️ AppState chưa có → inject stub vào SettingsView.swift"
+              cat >> "$SETTINGS_FILE" <<'SWIFT'
 
           // ==================== AUTO-INJECTED APPSTATE STUB ====================
           import Foundation
@@ -94,7 +171,6 @@ jobs:
           @MainActor
           final class AppState: ObservableObject {
               static let shared = AppState()
-
               @Published var isBusy: Bool = false
               @Published var selectedFile: URL? = nil
               @Published var currentPath: String = ""
@@ -104,16 +180,12 @@ jobs:
               @Published var showSettings: Bool = false
               @Published var showOnboarding: Bool = false
               @Published var theme: String = "dark"
-
-              // Các property mà SettingsView dùng cho toggle isSupported:
               @Published var isSupported: Bool = true
               @Published var isEnabled: Bool = true
               @Published var isActive: Bool = true
               @Published var enabled: Bool = true
               @Published var supported: Bool = true
-
               init() {}
-
               func reset() {
                   isBusy = false
                   selectedFile = nil
@@ -125,7 +197,29 @@ jobs:
           }
           // ==================== END STUB ====================
           SWIFT
-          echo "Đã inject AppState stub mới có property isSupported"
+              echo "Đã inject AppState stub"
+            else
+              echo "✓ AppState đã tồn tại"
+            fi
+          fi
+
+      - name: Force app name to SOVIA
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Đổi tên app thành SOVIA ==="
+
+          for PLIST in $(find . -name "Info.plist" -not -path "*/DerivedData/*" | head -5); do
+            echo "→ $PLIST"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName SOVIA" "$PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string SOVIA" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleName SOVIA" "$PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :CFBundleName string SOVIA" "$PLIST"
+          done
+
+          PBXPROJ="$PROJECT_PATH/project.pbxproj"
+          sed -i '' 's/PRODUCT_NAME = 3105;/PRODUCT_NAME = SOVIA;/g' "$PBXPROJ"
+          sed -i '' 's/PRODUCT_NAME = "3105";/PRODUCT_NAME = SOVIA;/g' "$PBXPROJ"
 
       - name: Discover schemes
         id: schemes
@@ -199,7 +293,7 @@ jobs:
           path: SOVIA-unsigned.ipa
           retention-days: 7
 
-      - name: Upload build log (always)
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
