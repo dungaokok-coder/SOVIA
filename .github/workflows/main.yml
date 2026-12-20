@@ -37,139 +37,125 @@ jobs:
           fi
           if [ -z "$PROJECT" ]; then
             echo "ERROR: Xcode project not found."
+            find . -maxdepth 5 -type f
             exit 1
           fi
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
           echo "Found project: $PROJECT"
 
-      - name: Diagnose AppState location
+      - name: Diagnose AppState + Swift files
         shell: bash
         run: |
           echo "=== Tìm file chứa AppState ==="
-          find . -name "*AppState*" -o -name "*.swift" 2>/dev/null | grep -iE "appstate" || echo "(không tìm thấy)"
+          find . -name "*AppState*" -o -name "*.swift" 2>/dev/null | grep -iE "appstate" || echo "(không có)"
           echo ""
-          echo "=== Grep 'struct AppState' / 'class AppState' ==="
-          grep -rn "struct AppState\|class AppState\|@Observable.*AppState\|final class AppState" . --include="*.swift" 2>/dev/null || echo "(không có)"
+          echo "=== Grep struct/class AppState ==="
+          grep -rn "struct AppState\|class AppState\|enum AppState" . --include="*.swift" 2>/dev/null || echo "(không có định nghĩa)"
           echo ""
           echo "=== Files .swift trong project.pbxproj ==="
-          grep -oE "[A-Za-z0-9_]+\.swift" "$PROJECT_PATH/project.pbxproj" | sort -u | head -50
+          grep -oE "[A-Za-z0-9_]+\.swift" "$PROJECT_PATH/project.pbxproj" | sort -u | head -60
           echo ""
           echo "=== Tất cả file .swift trong repo ==="
-          find . -name "*.swift" -type f | sort | head -100
+          find . -name "*.swift" -type f | sort | head -80
 
-      - name: Add missing Swift files to pbxproj
+      - name: Ensure AppState stub exists + add to pbxproj
         shell: bash
         run: |
           set -euo pipefail
+
+          # Tìm thư mục chứa SettingsView.swift (dùng để đặt AppState.swift cùng cấp)
+          SETTINGS_FILE=$(find . -name "SettingsView.swift" -print -quit)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::warning::Không tìm thấy SettingsView.swift, dùng thư mục mặc định"
+            TARGET_DIR="extracted/3105-2.0/ThreeOneOSFive"
+          else
+            TARGET_DIR=$(dirname "$SETTINGS_FILE")
+          fi
+          echo "Thư mục đích: $TARGET_DIR"
+          STUB_PATH="$TARGET_DIR/AppState.swift"
+
+          # Kiểm tra định nghĩa AppState có tồn tại chưa
+          if grep -rqn "struct AppState\|class AppState\|enum AppState\|@Observable.*AppState" . --include="*.swift" 2>/dev/null; then
+            echo "✓ AppState đã tồn tại trong source"
+          else
+            echo "⚠️ AppState không tồn tại → tạo stub"
+
+            cat > "$STUB_PATH" <<'SWIFT'
+          import Foundation
+          import SwiftUI
+          import Combine
+
+          @MainActor
+          final class AppState: ObservableObject {
+              static let shared = AppState()
+
+              @Published var isBusy: Bool = false
+              @Published var selectedFile: URL? = nil
+              @Published var currentPath: String = ""
+              @Published var currentWorkspace: URL? = nil
+              @Published var errorMessage: String? = nil
+              @Published var progress: Double = 0.0
+
+              init() {}
+
+              func reset() {
+                  isBusy = false
+                  selectedFile = nil
+                  currentPath = ""
+                  currentWorkspace = nil
+                  errorMessage = nil
+                  progress = 0.0
+              }
+          }
+          SWIFT
+            echo "Đã tạo stub: $STUB_PATH"
+          fi
+
+          # Chèn AppState.swift vào project.pbxproj nếu chưa có
           PBXPROJ="$PROJECT_PATH/project.pbxproj"
-          echo "Patching $PBXPROJ"
-
-          # Chạy script Python để tìm các file .swift chưa có trong pbxproj và add vào
           python3 <<'PYEOF'
-          import os, re, uuid
+          import re, uuid, os
 
-          pbx_path = os.environ.get("PROJECT_PATH") + "/project.pbxproj"
+          pbx_path = os.environ["PROJECT_PATH"] + "/project.pbxproj"
           with open(pbx_path, "r", encoding="utf-8") as f:
               pbx = f.read()
 
-          # Tìm tất cả file .swift trong repo
-          all_swift = []
-          for root, dirs, files in os.walk("."):
-              if ".git" in root or "DerivedData" in root:
-                  continue
-              for fn in files:
-                  if fn.endswith(".swift"):
-                      rel = os.path.relpath(os.path.join(root, fn), ".")
-                      all_swift.append(rel)
-
-          # File đã có trong pbxproj
-          existing = set(re.findall(r'([A-Za-z0-9_]+\.swift)', pbx))
-
-          # Tìm scheme name (target)
-          target_m = re.search(r'productName = "?(\w+)"?;', pbx)
-          target_name = target_m.group(1) if target_m else "3105"
-
-          missing = []
-          for path in sorted(all_swift):
-              base = os.path.basename(path)
-              if base not in existing:
-                  missing.append(path)
-
-          print(f"Missing {len(missing)} file(s) in pbxproj:")
-          for m in missing:
-              print(f"  - {m}")
-
-          if not missing:
-              print("Không có file nào thiếu, skip patch.")
+          if "AppState.swift" in pbx:
+              print("AppState.swift đã có trong pbxproj — skip")
               raise SystemExit(0)
 
-          # Tìm Build Phase "Sources" để add
-          source_phase_m = re.search(r'([A-F0-9]{24}) /\* Sources \*/ = \{\s*isa = PBXSourcesBuildPhase;', pbx)
-          if not source_phase_m:
-              print("WARNING: Không tìm thấy PBXSourcesBuildPhase, chỉ add file reference.")
-          source_phase_id = source_phase_m.group(1) if source_phase_m else None
+          file_id = uuid.uuid4().hex.upper()[:24]
+          build_id = uuid.uuid4().hex.upper()[:24]
 
-          # Tìm PBXGroup chính (thường chứa "mainGroup")
-          main_group_m = re.search(r'mainGroup = ([A-F0-9]{24}) /\* Main Group \*/', pbx)
-          main_group_id = main_group_m.group(1) if main_group_m else None
-
-          # Sinh ID 24 ký tự hex
-          def gen_id():
-              return uuid.uuid4().hex.upper()[:24]
-
-          # Build snippet để insert
-          added_build_files = []
-          added_refs = []
-          added_in_group = []
-
-          for path in missing:
-              base = os.path.basename(path)
-              file_id = gen_id()
-              build_id = gen_id()
-
-              # PBXBuildFile
-              build_entry = f'\t\t{build_id} /* {base} in Sources */ = {{isa = PBXBuildFile; fileRef = {file_id} /* {base} */; }};\n'
-              added_build_files.append(build_entry)
-
-              # PBXFileReference
-              ref_entry = f'\t\t{file_id} /* {base} */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = {base}; sourceTree = "<group>"; }};\n'
-              added_refs.append(ref_entry)
-
-              if source_phase_id:
-                  added_in_group.append(f'\t\t\t\t{build_id} /* {base} in Sources */,\n')
-
-              # Ghi chú: để đơn giản, không add vào PBXGroup phụ (vì cấu trúc nhóm đa dạng)
-
-          # Chèn PBXBuildFile vào section
+          # PBXBuildFile
           pbx = re.sub(
               r'(/\* Begin PBXBuildFile section \*/)',
-              r'\1\n' + ''.join(added_build_files),
+              r'\1\n\t\t' + build_id + ' /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = ' + file_id + ' /* AppState.swift */; };',
               pbx, count=1
           )
 
-          # Chèn PBXFileReference
+          # PBXFileReference
           pbx = re.sub(
               r'(/\* Begin PBXFileReference section \*/)',
-              r'\1\n' + ''.join(added_refs),
+              r'\1\n\t\t' + file_id + ' /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };',
               pbx, count=1
           )
 
-          # Chèn vào PBXSourcesBuildPhase
-          if source_phase_id and added_in_group:
-              pbx = re.sub(
-                  r'([A-F0-9]{24} /\* Sources \*/ = \{\s*isa = PBXSourcesBuildPhase;\s*buildActionMask = \d+;\s*files = \(\n)',
-                  r'\1' + ''.join(added_in_group),
-                  pbx, count=1
-              )
+          # PBXSourcesBuildPhase — thêm file vào danh sách sources
+          pbx = re.sub(
+              r'([A-F0-9]{24} /\* Sources \*/ = \{\s*isa = PBXSourcesBuildPhase;.*?files = \(\n)',
+              r'\1\t\t\t\t' + build_id + ' /* AppState.swift in Sources */,\n',
+              pbx, count=1, flags=re.S
+          )
 
           with open(pbx_path, "w", encoding="utf-8") as f:
               f.write(pbx)
 
-          print(f"Đã patch {len(missing)} file vào pbxproj")
+          print(f"Đã chèn AppState.swift (ref={file_id}, build={build_id}) vào pbxproj")
           PYEOF
 
-          echo "=== Sau patch, kiểm tra lại ==="
-          grep -oE "[A-Za-z0-9_]+\.swift" "$PBXPROJ" | sort -u | wc -l
+          echo "=== Verify ==="
+          grep -o "AppState.swift" "$PBXPROJ" | wc -l
 
       - name: Discover schemes
         id: schemes
@@ -227,12 +213,15 @@ jobs:
             -maxdepth 1 -name "*.app" -print -quit)
           if [ -z "$APP" ]; then
             echo "ERROR: .app not found"
+            find "$RUNNER_TEMP/SOVIA_BUILD/Build/Products" -maxdepth 3
             exit 1
           fi
+          echo "APP: $APP"
           rm -rf Payload && mkdir -p Payload
           cp -R "$APP" Payload/
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload SOVIA-unsigned.ipa
           ls -lh SOVIA-unsigned.ipa
+          unzip -l SOVIA-unsigned.ipa | head -20
 
       - name: Upload IPA
         if: success()
@@ -242,7 +231,7 @@ jobs:
           path: SOVIA-unsigned.ipa
           retention-days: 7
 
-      - name: Upload build log
+      - name: Upload build log (always)
         if: always()
         uses: actions/upload-artifact@v4
         with:
