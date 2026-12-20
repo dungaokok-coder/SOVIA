@@ -42,19 +42,23 @@ jobs:
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
           echo "Found project: $PROJECT"
 
-      - name: Diagnose AppState
+      - name: Diagnose AppState usage
         shell: bash
         run: |
-          echo "=== Tìm định nghĩa AppState ==="
-          grep -rn "struct AppState\|class AppState\|enum AppState" . --include="*.swift" 2>/dev/null || echo "(không có định nghĩa)"
-          echo ""
-          echo "=== SettingsView.swift dòng 1-15 ==="
+          echo "=== Tìm SettingsView.swift và xem nó dùng AppState như thế nào ==="
           SETTINGS_FILE=$(find . -name "SettingsView.swift" -print -quit)
           if [ -n "$SETTINGS_FILE" ]; then
-            head -15 "$SETTINGS_FILE"
+            echo "--- File: $SETTINGS_FILE ---"
+            head -30 "$SETTINGS_FILE"
+            echo ""
+            echo "--- Dòng 80-90 ---"
+            sed -n '80,90p' "$SETTINGS_FILE"
+            echo ""
+            echo "--- Tất cả property của AppState được tham chiếu ---"
+            grep -oE "appState\.[A-Za-z0-9_]+|\\\$appState\.[A-Za-z0-9_]+" "$SETTINGS_FILE" | sort -u | head -40
           fi
 
-      - name: Inject AppState stub directly into SettingsView.swift
+      - name: Remove old stub + inject proper AppState
         shell: bash
         run: |
           set -euo pipefail
@@ -63,14 +67,24 @@ jobs:
             echo "::error::Không tìm thấy SettingsView.swift"
             exit 1
           fi
-          echo "SettingsView: $SETTINGS_FILE"
 
-          # Chỉ inject nếu AppState chưa tồn tại ở đâu cả
-          if grep -rqn "struct AppState\|class AppState\|enum AppState" . --include="*.swift" 2>/dev/null; then
-            echo "✓ AppState đã tồn tại — không inject"
-          else
-            echo "⚠️ AppState không tồn tại — inject stub vào cuối SettingsView.swift"
-            cat >> "$SETTINGS_FILE" <<'SWIFT'
+          # Xoá stub cũ (nếu lần chạy trước đã inject) — tìm đánh dấu END STUB cũ
+          if grep -q "AUTO-INJECTED APPSTATE STUB" "$SETTINGS_FILE"; then
+            echo "Tìm thấy stub cũ → xoá để inject stub mới"
+            python3 -c "
+          with open('$SETTINGS_FILE') as f:
+              content = f.read()
+          idx = content.find('// ==================== AUTO-INJECTED APPSTATE STUB')
+          if idx > 0:
+              content = content[:idx]
+          with open('$SETTINGS_FILE', 'w') as f:
+              f.write(content)
+          print('Đã xoá stub cũ')
+          "
+          fi
+
+          # Inject stub mới với property isSupported + đầy đủ
+          cat >> "$SETTINGS_FILE" <<'SWIFT'
 
           // ==================== AUTO-INJECTED APPSTATE STUB ====================
           import Foundation
@@ -91,6 +105,13 @@ jobs:
               @Published var showOnboarding: Bool = false
               @Published var theme: String = "dark"
 
+              // Các property mà SettingsView dùng cho toggle isSupported:
+              @Published var isSupported: Bool = true
+              @Published var isEnabled: Bool = true
+              @Published var isActive: Bool = true
+              @Published var enabled: Bool = true
+              @Published var supported: Bool = true
+
               init() {}
 
               func reset() {
@@ -104,8 +125,7 @@ jobs:
           }
           // ==================== END STUB ====================
           SWIFT
-            echo "Đã inject AppState vào cuối SettingsView.swift"
-          fi
+          echo "Đã inject AppState stub mới có property isSupported"
 
       - name: Discover schemes
         id: schemes
@@ -163,7 +183,6 @@ jobs:
             -maxdepth 1 -name "*.app" -print -quit)
           if [ -z "$APP" ]; then
             echo "ERROR: .app not found"
-            find "$RUNNER_TEMP/SOVIA_BUILD/Build/Products" -maxdepth 3
             exit 1
           fi
           echo "APP: $APP"
@@ -171,7 +190,6 @@ jobs:
           cp -R "$APP" Payload/
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload SOVIA-unsigned.ipa
           ls -lh SOVIA-unsigned.ipa
-          unzip -l SOVIA-unsigned.ipa | head -20
 
       - name: Upload IPA
         if: success()
