@@ -42,40 +42,134 @@ jobs:
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
           echo "Found project: $PROJECT"
 
-      - name: Diagnose AppState + missing files
+      - name: Diagnose AppState location
         shell: bash
         run: |
-          set -euo pipefail
-          PROJECT_DIR=$(dirname "$PROJECT_PATH")
-          echo "=== Tìm AppState.swift ==="
-          find . -name "*AppState*" -o -name "*.swift" 2>/dev/null | grep -i appstate || echo "(không tìm thấy file nào chứa AppState trong tên)"
+          echo "=== Tìm file chứa AppState ==="
+          find . -name "*AppState*" -o -name "*.swift" 2>/dev/null | grep -iE "appstate" || echo "(không tìm thấy)"
           echo ""
-          echo "=== Grep struct/class AppState ==="
-          grep -rn "struct AppState\|class AppState\|enum AppState" . --include="*.swift" 2>/dev/null || echo "(không có định nghĩa AppState)"
+          echo "=== Grep 'struct AppState' / 'class AppState' ==="
+          grep -rn "struct AppState\|class AppState\|@Observable.*AppState\|final class AppState" . --include="*.swift" 2>/dev/null || echo "(không có)"
           echo ""
-          echo "=== Files trong project.pbxproj ==="
+          echo "=== Files .swift trong project.pbxproj ==="
           grep -oE "[A-Za-z0-9_]+\.swift" "$PROJECT_PATH/project.pbxproj" | sort -u | head -50
           echo ""
           echo "=== Tất cả file .swift trong repo ==="
-          find . -name "*.swift" -type f | sort | head -80
+          find . -name "*.swift" -type f | sort | head -100
 
-      - name: Install XcodeGen (to regenerate project)
-        run: brew install xcodegen
-
-      - name: Try regenerate project with xcodegen (if project.yml exists)
+      - name: Add missing Swift files to pbxproj
         shell: bash
         run: |
           set -euo pipefail
-          PROJECT_DIR=$(dirname "$PROJECT_PATH")
-          if [ -f "$PROJECT_DIR/project.yml" ]; then
-            echo "Tìm thấy project.yml → regenerate project bằng xcodegen"
-            cd "$PROJECT_DIR"
-            xcodegen generate
-            cd - > /dev/null
-            echo "Đã regenerate project"
-          else
-            echo "Không có project.yml → giữ nguyên project.pbxproj"
-          fi
+          PBXPROJ="$PROJECT_PATH/project.pbxproj"
+          echo "Patching $PBXPROJ"
+
+          # Chạy script Python để tìm các file .swift chưa có trong pbxproj và add vào
+          python3 <<'PYEOF'
+          import os, re, uuid
+
+          pbx_path = os.environ.get("PROJECT_PATH") + "/project.pbxproj"
+          with open(pbx_path, "r", encoding="utf-8") as f:
+              pbx = f.read()
+
+          # Tìm tất cả file .swift trong repo
+          all_swift = []
+          for root, dirs, files in os.walk("."):
+              if ".git" in root or "DerivedData" in root:
+                  continue
+              for fn in files:
+                  if fn.endswith(".swift"):
+                      rel = os.path.relpath(os.path.join(root, fn), ".")
+                      all_swift.append(rel)
+
+          # File đã có trong pbxproj
+          existing = set(re.findall(r'([A-Za-z0-9_]+\.swift)', pbx))
+
+          # Tìm scheme name (target)
+          target_m = re.search(r'productName = "?(\w+)"?;', pbx)
+          target_name = target_m.group(1) if target_m else "3105"
+
+          missing = []
+          for path in sorted(all_swift):
+              base = os.path.basename(path)
+              if base not in existing:
+                  missing.append(path)
+
+          print(f"Missing {len(missing)} file(s) in pbxproj:")
+          for m in missing:
+              print(f"  - {m}")
+
+          if not missing:
+              print("Không có file nào thiếu, skip patch.")
+              raise SystemExit(0)
+
+          # Tìm Build Phase "Sources" để add
+          source_phase_m = re.search(r'([A-F0-9]{24}) /\* Sources \*/ = \{\s*isa = PBXSourcesBuildPhase;', pbx)
+          if not source_phase_m:
+              print("WARNING: Không tìm thấy PBXSourcesBuildPhase, chỉ add file reference.")
+          source_phase_id = source_phase_m.group(1) if source_phase_m else None
+
+          # Tìm PBXGroup chính (thường chứa "mainGroup")
+          main_group_m = re.search(r'mainGroup = ([A-F0-9]{24}) /\* Main Group \*/', pbx)
+          main_group_id = main_group_m.group(1) if main_group_m else None
+
+          # Sinh ID 24 ký tự hex
+          def gen_id():
+              return uuid.uuid4().hex.upper()[:24]
+
+          # Build snippet để insert
+          added_build_files = []
+          added_refs = []
+          added_in_group = []
+
+          for path in missing:
+              base = os.path.basename(path)
+              file_id = gen_id()
+              build_id = gen_id()
+
+              # PBXBuildFile
+              build_entry = f'\t\t{build_id} /* {base} in Sources */ = {{isa = PBXBuildFile; fileRef = {file_id} /* {base} */; }};\n'
+              added_build_files.append(build_entry)
+
+              # PBXFileReference
+              ref_entry = f'\t\t{file_id} /* {base} */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = {base}; sourceTree = "<group>"; }};\n'
+              added_refs.append(ref_entry)
+
+              if source_phase_id:
+                  added_in_group.append(f'\t\t\t\t{build_id} /* {base} in Sources */,\n')
+
+              # Ghi chú: để đơn giản, không add vào PBXGroup phụ (vì cấu trúc nhóm đa dạng)
+
+          # Chèn PBXBuildFile vào section
+          pbx = re.sub(
+              r'(/\* Begin PBXBuildFile section \*/)',
+              r'\1\n' + ''.join(added_build_files),
+              pbx, count=1
+          )
+
+          # Chèn PBXFileReference
+          pbx = re.sub(
+              r'(/\* Begin PBXFileReference section \*/)',
+              r'\1\n' + ''.join(added_refs),
+              pbx, count=1
+          )
+
+          # Chèn vào PBXSourcesBuildPhase
+          if source_phase_id and added_in_group:
+              pbx = re.sub(
+                  r'([A-F0-9]{24} /\* Sources \*/ = \{\s*isa = PBXSourcesBuildPhase;\s*buildActionMask = \d+;\s*files = \(\n)',
+                  r'\1' + ''.join(added_in_group),
+                  pbx, count=1
+              )
+
+          with open(pbx_path, "w", encoding="utf-8") as f:
+              f.write(pbx)
+
+          print(f"Đã patch {len(missing)} file vào pbxproj")
+          PYEOF
+
+          echo "=== Sau patch, kiểm tra lại ==="
+          grep -oE "[A-Za-z0-9_]+\.swift" "$PBXPROJ" | sort -u | wc -l
 
       - name: Discover schemes
         id: schemes
@@ -133,16 +227,12 @@ jobs:
             -maxdepth 1 -name "*.app" -print -quit)
           if [ -z "$APP" ]; then
             echo "ERROR: .app not found"
-            find "$RUNNER_TEMP/SOVIA_BUILD/Build/Products" -maxdepth 3
             exit 1
           fi
-          echo "APP: $APP"
-
           rm -rf Payload && mkdir -p Payload
           cp -R "$APP" Payload/
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload SOVIA-unsigned.ipa
           ls -lh SOVIA-unsigned.ipa
-          unzip -l SOVIA-unsigned.ipa | head -20
 
       - name: Upload IPA
         if: success()
@@ -152,7 +242,7 @@ jobs:
           path: SOVIA-unsigned.ipa
           retention-days: 7
 
-      - name: Upload build log (always)
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
