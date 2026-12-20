@@ -29,7 +29,6 @@ jobs:
           set -euo pipefail
           PROJECT=$(find . -name "*.xcodeproj" -type d -print -quit)
           if [ -z "$PROJECT" ]; then
-            echo "No Xcode project, extracting ZIPs..."
             find . -name "*.zip" -print0 |
             while IFS= read -r -d '' FILE; do
               unzip -oq "$FILE" -d extracted
@@ -38,7 +37,6 @@ jobs:
           fi
           if [ -z "$PROJECT" ]; then
             echo "ERROR: Xcode project not found."
-            find . -maxdepth 5 -type f
             exit 1
           fi
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
@@ -80,7 +78,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             SWIFT_VERSION=5.0 \
-            IPHONEOS_DEPLOYMENT_TARGET=14.0 \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
             2>&1 | tee build.log
           EXIT=${PIPESTATUS[0]}
 
@@ -105,7 +103,6 @@ jobs:
           fi
           echo "APP: $APP"
 
-          # Đảm bảo có icon + bundle info cho Esign
           rm -rf Payload && mkdir -p Payload
           cp -R "$APP" Payload/
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload SOVIA-unsigned.ipa
