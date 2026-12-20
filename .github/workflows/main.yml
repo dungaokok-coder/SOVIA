@@ -42,13 +42,16 @@ jobs:
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
           echo "Found project: $PROJECT"
 
+          # Xoá __MACOSX rác từ zip
+          rm -rf extracted/__MACOSX 2>/dev/null || true
+
       - name: Diagnose app icon
         shell: bash
         run: |
           echo "=== Tìm AppIcon.appiconset ==="
           find . -name "*.appiconset" -type d
           echo ""
-          echo "=== Liệt kê file icon + kích thước ==="
+          echo "=== File icon + kích thước ==="
           find . -name "*.appiconset" -type d | while read -r DIR; do
             echo "--- $DIR ---"
             ls -la "$DIR" || true
@@ -58,69 +61,43 @@ jobs:
           done
           echo ""
           echo "=== Contents.json ==="
-          find . -name "*.appiconset" -type d -exec cat "{}/Contents.json" \; | head -100 || true
+          find . -name "*.appiconset" -type d -exec cat "{}/Contents.json" \; 2>/dev/null | head -100 || true
 
       - name: Fix AppIcon sizes
         shell: bash
         run: |
           set -euo pipefail
-          echo "=== Sửa kích thước AppIcon về 1024x1024 ==="
+          echo "=== Sửa kích thước AppIcon ==="
 
           find . -name "*.appiconset" -type d | while read -r DIR; do
             echo "→ Xử lý $DIR"
 
-            # Tìm PNG lớn nhất trong thư mục (dùng làm gốc resize)
-            BIGGEST=$(ls -S "$DIR"/*.png 2>/dev/null | head -1)
+            BIGGEST=$(ls -S "$DIR"/*.png 2>/dev/null | head -1 || true)
 
-            if [ -z "$BIGGEST" ]; then
-              echo "  ⚠ Không có PNG nào → tạo icon placeholder SOVIA"
-
-              # Dùng python tạo ảnh 1024x1024 đơn giản
-              python3 <<'PYEOF'
-          import struct, zlib, os
-
-          def create_png(path, width, height, color):
-              # Tạo PNG 1 màu đơn giản bằng zlib
-              def chunk(chunk_type, data):
-                  c = chunk_type + data
-                  return struct.pack('!I', len(data)) + c + struct.pack('!I', zlib.crc32(c) & 0xffffffff)
-              raw = b''
-              for y in range(height):
-                  raw += b'\x00' + bytes(color) * width
-              png = b'\x89PNG\r\n\x1a\n'
-              png += chunk(b'IHDR', struct.pack('!IIBBBBB', width, height, 8, 2, 0, 0, 0))
-              png += chunk(b'IDAT', zlib.compress(raw))
-              png += chunk(b'IEND', b'')
-              with open(path, 'wb') as f:
-                  f.write(png)
-          PYEOF
-            else
+            if [ -n "$BIGGEST" ] && [ -f "$BIGGEST" ]; then
               echo "  Icon gốc: $BIGGEST"
               W=$(sips -g pixelWidth "$BIGGEST" | awk '/pixelWidth/ {print $2}')
               H=$(sips -g pixelHeight "$BIGGEST" | awk '/pixelHeight/ {print $2}')
               echo "  Kích thước hiện tại: ${W}x${H}"
+            else
+              echo "  ⚠ Không có PNG nào trong $DIR"
             fi
 
-            # Resize tất cả PNG về đúng kích thước mà Contents.json yêu cầu
-            # Cách đơn giản nhất: resize tất cả PNG lớn về 1024x1024 nếu > 1024
             for PNG in "$DIR"/*.png; do
               [ -f "$PNG" ] || continue
               PW=$(sips -g pixelWidth "$PNG" | awk '/pixelWidth/ {print $2}')
               PH=$(sips -g pixelHeight "$PNG" | awk '/pixelHeight/ {print $2}')
               NAME=$(basename "$PNG")
 
-              # Nếu là AppIcon-1024 hoặc tên có "1024" → resize về 1024
-              if echo "$NAME" | grep -q "1024"; then
+              # Nếu tên có "1024" → resize về 1024
+              if echo "$NAME" | grep -q -- "1024"; then
                 if [ "$PW" != "1024" ] || [ "$PH" != "1024" ]; then
                   echo "  Resize $NAME từ ${PW}x${PH} → 1024x1024"
                   sips -z 1024 1024 "$PNG" --out "$PNG" >/dev/null
                 fi
-              fi
-              # Các file khác: nếu quá lớn, resize về đúng theo size trong tên nếu có
-              if echo "$NAME" | grep -qE "-(20|29|40|58|60|76|80|87|120|152|167|180|1024)"; then
-                # Trích xuất kích thước từ tên
-                SIZE=$(echo "$NAME" | grep -oE "[0-9]+" | tail -1)
-                if [ "$SIZE" -ge 20 ] && [ "$SIZE" -le 1024 ]; then
+              else
+                SIZE=$(echo "$NAME" | grep -oE "[0-9]+" | tail -1 || true)
+                if [ -n "$SIZE" ] && [ "$SIZE" -ge 20 ] && [ "$SIZE" -le 1024 ]; then
                   if [ "$PW" != "$SIZE" ] || [ "$PH" != "$SIZE" ]; then
                     echo "  Resize $NAME từ ${PW}x${PH} → ${SIZE}x${SIZE}"
                     sips -z "$SIZE" "$SIZE" "$PNG" --out "$PNG" >/dev/null
@@ -129,17 +106,12 @@ jobs:
               fi
             done
 
-            # Xoá AppIcon-1024.png cũ nếu có mà Contents.json không nhắc đến → tránh báo lỗi "no applicable content"
-            # Hoặc ngược lại — kiểm tra Contents.json có yêu cầu 1024 không
             if [ -f "$DIR/Contents.json" ]; then
-              if grep -q "1024" "$DIR/Contents.json"; then
-                # Contents.json cần 1024 → đảm bảo có file
-                if [ ! -f "$DIR/AppIcon-1024.png" ]; then
+              if grep -q -- "1024" "$DIR/Contents.json"; then
+                if [ ! -f "$DIR/AppIcon-1024.png" ] && [ -n "$BIGGEST" ] && [ -f "$BIGGEST" ]; then
                   echo "  Contents.json cần 1024 → tạo từ icon lớn nhất"
-                  if [ -n "$BIGGEST" ] && [ -f "$BIGGEST" ]; then
-                    cp "$BIGGEST" "$DIR/AppIcon-1024.png"
-                    sips -z 1024 1024 "$DIR/AppIcon-1024.png" --out "$DIR/AppIcon-1024.png" >/dev/null
-                  fi
+                  cp "$BIGGEST" "$DIR/AppIcon-1024.png"
+                  sips -z 1024 1024 "$DIR/AppIcon-1024.png" --out "$DIR/AppIcon-1024.png" >/dev/null
                 fi
               fi
             fi
@@ -149,7 +121,7 @@ jobs:
           find . -name "*.appiconset" -type d | while read -r DIR; do
             echo "--- $DIR ---"
             for PNG in "$DIR"/*.png; do
-              [ -f "$PNG" ] && sips -g pixelWidth -g pixelHeight "$PNG" 2>/dev/null | grep -E "(pixel|png)" || true
+              [ -f "$PNG" ] && sips -g pixelWidth -g pixelHeight "$PNG" 2>/dev/null || true
             done
           done
 
@@ -277,13 +249,17 @@ jobs:
             -maxdepth 1 -name "*.app" -print -quit)
           if [ -z "$APP" ]; then
             echo "ERROR: .app not found"
+            find "$RUNNER_TEMP/SOVIA_BUILD/Build/Products" -maxdepth 3
             exit 1
           fi
           echo "APP: $APP"
+
           rm -rf Payload && mkdir -p Payload
           cp -R "$APP" Payload/
+
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload SOVIA-unsigned.ipa
           ls -lh SOVIA-unsigned.ipa
+          unzip -l SOVIA-unsigned.ipa | head -20
 
       - name: Upload IPA
         if: success()
