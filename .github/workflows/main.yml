@@ -37,50 +37,42 @@ jobs:
           fi
           if [ -z "$PROJECT" ]; then
             echo "ERROR: Xcode project not found."
-            find . -maxdepth 5 -type f
             exit 1
           fi
           echo "PROJECT_PATH=$PROJECT" >> "$GITHUB_ENV"
           echo "Found project: $PROJECT"
 
-      - name: Diagnose AppState + Swift files
+      - name: Diagnose AppState
         shell: bash
         run: |
-          echo "=== Tìm file chứa AppState ==="
-          find . -name "*AppState*" -o -name "*.swift" 2>/dev/null | grep -iE "appstate" || echo "(không có)"
-          echo ""
-          echo "=== Grep struct/class AppState ==="
+          echo "=== Tìm định nghĩa AppState ==="
           grep -rn "struct AppState\|class AppState\|enum AppState" . --include="*.swift" 2>/dev/null || echo "(không có định nghĩa)"
           echo ""
-          echo "=== Files .swift trong project.pbxproj ==="
-          grep -oE "[A-Za-z0-9_]+\.swift" "$PROJECT_PATH/project.pbxproj" | sort -u | head -60
-          echo ""
-          echo "=== Tất cả file .swift trong repo ==="
-          find . -name "*.swift" -type f | sort | head -80
+          echo "=== SettingsView.swift dòng 1-15 ==="
+          SETTINGS_FILE=$(find . -name "SettingsView.swift" -print -quit)
+          if [ -n "$SETTINGS_FILE" ]; then
+            head -15 "$SETTINGS_FILE"
+          fi
 
-      - name: Ensure AppState stub exists + add to pbxproj
+      - name: Inject AppState stub directly into SettingsView.swift
         shell: bash
         run: |
           set -euo pipefail
-
-          # Tìm thư mục chứa SettingsView.swift (dùng để đặt AppState.swift cùng cấp)
           SETTINGS_FILE=$(find . -name "SettingsView.swift" -print -quit)
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "::warning::Không tìm thấy SettingsView.swift, dùng thư mục mặc định"
-            TARGET_DIR="extracted/3105-2.0/ThreeOneOSFive"
-          else
-            TARGET_DIR=$(dirname "$SETTINGS_FILE")
+            echo "::error::Không tìm thấy SettingsView.swift"
+            exit 1
           fi
-          echo "Thư mục đích: $TARGET_DIR"
-          STUB_PATH="$TARGET_DIR/AppState.swift"
+          echo "SettingsView: $SETTINGS_FILE"
 
-          # Kiểm tra định nghĩa AppState có tồn tại chưa
-          if grep -rqn "struct AppState\|class AppState\|enum AppState\|@Observable.*AppState" . --include="*.swift" 2>/dev/null; then
-            echo "✓ AppState đã tồn tại trong source"
+          # Chỉ inject nếu AppState chưa tồn tại ở đâu cả
+          if grep -rqn "struct AppState\|class AppState\|enum AppState" . --include="*.swift" 2>/dev/null; then
+            echo "✓ AppState đã tồn tại — không inject"
           else
-            echo "⚠️ AppState không tồn tại → tạo stub"
+            echo "⚠️ AppState không tồn tại — inject stub vào cuối SettingsView.swift"
+            cat >> "$SETTINGS_FILE" <<'SWIFT'
 
-            cat > "$STUB_PATH" <<'SWIFT'
+          // ==================== AUTO-INJECTED APPSTATE STUB ====================
           import Foundation
           import SwiftUI
           import Combine
@@ -95,6 +87,9 @@ jobs:
               @Published var currentWorkspace: URL? = nil
               @Published var errorMessage: String? = nil
               @Published var progress: Double = 0.0
+              @Published var showSettings: Bool = false
+              @Published var showOnboarding: Bool = false
+              @Published var theme: String = "dark"
 
               init() {}
 
@@ -107,55 +102,10 @@ jobs:
                   progress = 0.0
               }
           }
+          // ==================== END STUB ====================
           SWIFT
-            echo "Đã tạo stub: $STUB_PATH"
+            echo "Đã inject AppState vào cuối SettingsView.swift"
           fi
-
-          # Chèn AppState.swift vào project.pbxproj nếu chưa có
-          PBXPROJ="$PROJECT_PATH/project.pbxproj"
-          python3 <<'PYEOF'
-          import re, uuid, os
-
-          pbx_path = os.environ["PROJECT_PATH"] + "/project.pbxproj"
-          with open(pbx_path, "r", encoding="utf-8") as f:
-              pbx = f.read()
-
-          if "AppState.swift" in pbx:
-              print("AppState.swift đã có trong pbxproj — skip")
-              raise SystemExit(0)
-
-          file_id = uuid.uuid4().hex.upper()[:24]
-          build_id = uuid.uuid4().hex.upper()[:24]
-
-          # PBXBuildFile
-          pbx = re.sub(
-              r'(/\* Begin PBXBuildFile section \*/)',
-              r'\1\n\t\t' + build_id + ' /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = ' + file_id + ' /* AppState.swift */; };',
-              pbx, count=1
-          )
-
-          # PBXFileReference
-          pbx = re.sub(
-              r'(/\* Begin PBXFileReference section \*/)',
-              r'\1\n\t\t' + file_id + ' /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };',
-              pbx, count=1
-          )
-
-          # PBXSourcesBuildPhase — thêm file vào danh sách sources
-          pbx = re.sub(
-              r'([A-F0-9]{24} /\* Sources \*/ = \{\s*isa = PBXSourcesBuildPhase;.*?files = \(\n)',
-              r'\1\t\t\t\t' + build_id + ' /* AppState.swift in Sources */,\n',
-              pbx, count=1, flags=re.S
-          )
-
-          with open(pbx_path, "w", encoding="utf-8") as f:
-              f.write(pbx)
-
-          print(f"Đã chèn AppState.swift (ref={file_id}, build={build_id}) vào pbxproj")
-          PYEOF
-
-          echo "=== Verify ==="
-          grep -o "AppState.swift" "$PBXPROJ" | wc -l
 
       - name: Discover schemes
         id: schemes
